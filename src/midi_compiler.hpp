@@ -284,13 +284,13 @@ inline bool ParseSmf(const uint8_t* data, size_t len, ParsedMidi& out) {
     return true;
 }
 
-inline void WritePhraseList(BinWriter& w, const std::vector<PhraseSpan>& phrases) {
+inline void WritePhraseList(BinWriter& w, const std::vector<PhraseSpan>& phrases, int64_t mergeGapUs = 0) {
     // Ensure non-overlapping strictly monotonic phrases
     std::vector<PhraseSpan> clean;
     clean.reserve(phrases.size());
     for (auto p : phrases) {
         if (p.endUs <= p.startUs) continue;
-        if (!clean.empty() && p.startUs < clean.back().endUs) {
+        if (!clean.empty() && p.startUs <= clean.back().endUs + mergeGapUs) {
             if (p.endUs > clean.back().endUs) clean.back().endUs = p.endUs;
             continue;
         }
@@ -353,10 +353,10 @@ struct CompileSummary {
 inline void BuildFiveFretPayload(const MidiTrackData& trk, const ParsedMidi& midi, int hopoThreshTicks,
                                  std::vector<uint8_t>& outPayload, bool hasDiff[4]) {
     BinWriter w;
-    WritePhraseList(w, CollectNotePhrases(trk, midi, 116)); // PowerPhrases (Overdrive)
-    WritePhraseList(w, CollectNotePhrases(trk, midi, 103)); // SoloPhrases
-    WritePhraseList(w, CollectNotePhrases(trk, midi, 105)); // FaceOff1
-    WritePhraseList(w, CollectNotePhrases(trk, midi, 106)); // FaceOff2
+    WritePhraseList(w, CollectNotePhrases(trk, midi, 116));        // PowerPhrases (Overdrive)
+    WritePhraseList(w, CollectNotePhrases(trk, midi, 103), 10000); // SoloPhrases (merge <10ms touching)
+    WritePhraseList(w, CollectNotePhrases(trk, midi, 105));        // FaceOff1
+    WritePhraseList(w, CollectNotePhrases(trk, midi, 106));        // FaceOff2
     w.WriteInt32(0); // FretPositions
     w.WriteInt32(0); // ActiveInstrumentEvents
 
@@ -395,12 +395,15 @@ inline void BuildFiveFretPayload(const MidiTrackData& trk, const ParsedMidi& mid
         hasDiff[d] = !chords.empty();
         w.WriteInt32((int32_t)chords.size());
 
+        int64_t sustainGapTicks = std::max<int64_t>(1, midi.resolution / 16); // ~30 ticks at 480 PPQ
         int64_t curUs = 0;
         int64_t prevTick = -1000000;
         uint8_t prevMask = 0;
         bool firstNote = true;
 
-        for (const auto& [tick, ch] : chords) {
+        for (auto it = chords.begin(); it != chords.end(); ++it) {
+            int64_t tick = it->first;
+            const auto& ch = it->second;
             int64_t tUs = midi.TickToUs(tick);
             int64_t deltaUs = tUs - curUs;
             if (deltaUs < 0) deltaUs = 0;
@@ -424,9 +427,23 @@ inline void BuildFiveFretPayload(const MidiTrackData& trk, const ParsedMidi& mid
             }
 
             uint8_t flagsByte = (ch.mask & 0x3Fu) | ((style & 0x03u) << 6);
+            int64_t endTick = ch.maxEndTick;
+            // Trim sustains cleanly before the next note unless it's a genuine extended sustain
+            // (single fret sustained well past a different-fret note).
+            auto nextIt = std::next(it);
+            if (nextIt != chords.end() && endTick > nextIt->first - sustainGapTicks) {
+                int64_t nextTick = nextIt->first;
+                uint8_t nextMask = nextIt->second.mask;
+                bool allowExtended = (popcnt == 1) && ((ch.mask & nextMask) == 0) &&
+                                     (endTick >= nextTick + midi.resolution / 4);
+                if (!allowExtended) {
+                    endTick = std::max(tick, nextTick - sustainGapTicks);
+                }
+            }
+
             int64_t sustainUs = 0;
-            if (ch.maxEndTick - tick > minSustainTicks) {
-                sustainUs = midi.TickToUs(ch.maxEndTick) - tUs;
+            if (endTick - tick > minSustainTicks) {
+                sustainUs = midi.TickToUs(endTick) - tUs;
                 if (sustainUs < 0) sustainUs = 0;
             }
 
@@ -562,14 +579,46 @@ inline void BuildLeadVocalsPayload(const MidiTrackData& trk, const ParsedMidi& m
     }
     hasVocals = true;
 
+    // Helper: convert Latin-1 bytes to UTF-8 if not already valid UTF-8
+    auto toUtf8 = [](const std::string& in) -> std::string {
+        // Check if valid UTF-8 first
+        bool validUtf8 = true;
+        for (size_t i = 0; i < in.size(); ) {
+            unsigned char c = (unsigned char)in[i];
+            if (c < 0x80) { i++; continue; }
+            int need = 0;
+            if ((c & 0xE0) == 0xC0 && c >= 0xC2) need = 1;
+            else if ((c & 0xF0) == 0xE0) need = 2;
+            else if ((c & 0xF8) == 0xF0 && c <= 0xF4) need = 3;
+            else { validUtf8 = false; break; }
+            if (i + need >= in.size()) { validUtf8 = false; break; }
+            for (int k = 1; k <= need; k++) {
+                if (((unsigned char)in[i + k] & 0xC0) != 0x80) { validUtf8 = false; break; }
+            }
+            if (!validUtf8) break;
+            i += need + 1;
+        }
+        if (validUtf8) return in;
+        std::string out;
+        out.reserve(in.size() + 8);
+        for (unsigned char c : in) {
+            if (c < 0x80) out.push_back((char)c);
+            else {
+                out.push_back((char)(0xC0 | (c >> 6)));
+                out.push_back((char)(0x80 | (c & 0x3F)));
+            }
+        }
+        return out;
+    };
+
     // Collect lyrics (from both Lyric meta 0x05 and non-bracket Text meta 0x01)
     std::map<int64_t, std::string> lyricByTick;
     for (const auto& l : trk.lyrics) {
-        if (!l.text.empty() && l.text[0] != '[') lyricByTick[l.tick] = l.text;
+        if (!l.text.empty() && l.text[0] != '[') lyricByTick[l.tick] = toUtf8(l.text);
     }
     for (const auto& l : trk.texts) {
         if (!l.text.empty() && l.text[0] != '[' && lyricByTick.find(l.tick) == lyricByTick.end()) {
-            lyricByTick[l.tick] = l.text;
+            lyricByTick[l.tick] = toUtf8(l.text);
         }
     }
 
@@ -620,9 +669,18 @@ inline void BuildLeadVocalsPayload(const MidiTrackData& trk, const ParsedMidi& m
     WritePhraseList(w, odPhrases);
     w.WriteInt32(0); // TuningInMidiCents
 
+    // Helper: find phrase index containing timeUs (-1 if none)
+    auto findPhraseIdx = [&](int64_t tUs) -> int {
+        for (size_t pi = 0; pi < vPhrases.size(); pi++) {
+            if (tUs >= vPhrases[pi].startUs && tUs < vPhrases[pi].endUs) return (int)pi;
+        }
+        return -1;
+    };
+
     // Build Lyrics & NoteSpline for Lead VocalPart (1 part)
     std::vector<std::pair<int64_t, std::string>> outLyrics;
     std::vector<std::pair<int64_t, uint8_t>> spline;
+    int prevPhraseIdx = -2;
 
     for (size_t i = 0; i < pitchNotes.size(); i++) {
         const auto& n = pitchNotes[i];
@@ -630,35 +688,99 @@ inline void BuildLeadVocalsPayload(const MidiTrackData& trk, const ParsedMidi& m
         int64_t eUs = midi.TickToUs(n.endTick);
         if (eUs <= sUs) eUs = sUs + 50000;
 
+        // Match lyric at exact tick or within +-15 ticks tolerance
         std::string lyr;
         auto it = lyricByTick.find(n.startTick);
-        if (it != lyricByTick.end()) lyr = it->second;
+        if (it == lyricByTick.end()) {
+            auto lb = lyricByTick.lower_bound(n.startTick - 15);
+            if (lb != lyricByTick.end() && lb->first <= n.startTick + 15) {
+                it = lb;
+            }
+        }
+        if (it != lyricByTick.end()) {
+            lyr = it->second;
+            lyricByTick.erase(it);
+        }
 
+        // Trim leading/trailing ASCII whitespace
+        while (!lyr.empty() && (lyr.front() == ' ' || lyr.front() == '\t' || lyr.front() == '\r' || lyr.front() == '\n'))
+            lyr.erase(lyr.begin());
+        while (!lyr.empty() && (lyr.back() == ' ' || lyr.back() == '\t' || lyr.back() == '\r' || lyr.back() == '\n'))
+            lyr.pop_back();
+
+        // Parse & strip RB3 vocal control suffixes (#, ^, * = talkie/unpitched; $, %, / = hidden/range/line-break)
         bool isTalkie = false;
-        bool isSlide = (lyr == "+");
-        if (!lyr.empty()) {
-            while (!lyr.empty() && (lyr.back() == '#' || lyr.back() == '^' || lyr.back() == '*')) {
+        bool stripped = true;
+        while (stripped && !lyr.empty()) {
+            stripped = false;
+            char c = lyr.back();
+            if (c == '#' || c == '^' || c == '*') {
                 isTalkie = true;
                 lyr.pop_back();
+                stripped = true;
+            } else if (c == '$' || c == '%' || c == '/') {
+                lyr.pop_back();
+                stripped = true;
             }
-            // Strip RB3 '$' hidden/harmony marker or '%' range marker
-            while (!lyr.empty() && (lyr.back() == '$' || lyr.back() == '%')) lyr.pop_back();
         }
-        if (!lyr.empty() && !isSlide) {
-            outLyrics.push_back({ sUs, lyr });
+        // Also strip leading '/' or '$' if present
+        while (!lyr.empty() && (lyr.front() == '/' || lyr.front() == '$')) lyr.erase(lyr.begin());
+
+        // Replace RB3 non-breaking space '§' (UTF-8 0xC2 0xA7) and '_' with space;
+        // strip stray '/' unless between two alphanumeric characters (e.g. "AC/DC", "24/7")
+        {
+            std::string cleaned;
+            cleaned.reserve(lyr.size());
+            for (size_t k = 0; k < lyr.size(); k++) {
+                if (k + 1 < lyr.size() && (unsigned char)lyr[k] == 0xC2 && (unsigned char)lyr[k + 1] == 0xA7) {
+                    cleaned.push_back(' ');
+                    k++;
+                } else if (lyr[k] == '_') {
+                    cleaned.push_back(' ');
+                } else if (lyr[k] == '/') {
+                    bool prevAlnum = (k > 0) && std::isalnum((unsigned char)lyr[k - 1]);
+                    bool nextAlnum = (k + 1 < lyr.size()) && std::isalnum((unsigned char)lyr[k + 1]);
+                    if (prevAlnum && nextAlnum) cleaned.push_back('/');
+                } else {
+                    cleaned.push_back(lyr[k]);
+                }
+            }
+            lyr = std::move(cleaned);
+        }
+
+        // Slide ('+') continuation: Stage Tour links slides via consecutive VocalState.On points in NoteSpline
+        // so all segments of the slide share ONE SyllableMetadata (keeping lyrics 1-to-1 in sync!).
+        int curPhraseIdx = findPhraseIdx(sUs);
+        bool samePhrase = (!spline.empty() && curPhraseIdx >= 0 && curPhraseIdx == prevPhraseIdx);
+        bool isSlide = ((lyr == "+") || lyr.empty()) && samePhrase;
+        if (lyr == "+") lyr.clear();
+
+        if (!isSlide) {
+            // Ensure every non-slide note emits a lyric entry (never leave an orphan SyllableMetadata)
+            int64_t lyrUs = sUs;
+            if (!outLyrics.empty() && lyrUs < outLyrics.back().first) lyrUs = outLyrics.back().first;
+            outLyrics.push_back({ lyrUs, lyr.empty() ? " " : lyr });
         }
 
         uint8_t pVal = isTalkie ? 0 : n.pitch;
         if (!spline.empty() && sUs < spline.back().first) sUs = spline.back().first;
         if (eUs < sUs) eUs = sUs;
 
-        // If previous point ended at the exact same time and this is a slide, overwrite previous OFF with ON
-        if (isSlide && !spline.empty() && spline.back().first == sUs) {
-            spline.back().second = (uint8_t)(pVal | 0x80u);
+        if (isSlide && !spline.empty()) {
+            // Connect slide directly from the previous note's end point (even across RB3's 20-60 tick gap!):
+            // Mark previous endpoint as VocalState.On (bit 7 = 1) so Stage Tour sets IsLastNoteOfAGroup=false
+            // and glides smoothly into the new pitch without closing or creating a new SyllableMetadata.
+            if (spline.back().first == sUs) {
+                spline.back().second = (uint8_t)(pVal | 0x80u);
+            } else {
+                spline.back().second |= 0x80u;
+                spline.push_back({ sUs, (uint8_t)(pVal | 0x80u) });
+            }
         } else {
             spline.push_back({ sUs, (uint8_t)(pVal | 0x80u) }); // VocalState.On -> bit 7 = 1
         }
         spline.push_back({ eUs, (uint8_t)(pVal & 0x7Fu) });     // VocalState.Off -> bit 7 = 0
+        prevPhraseIdx = curPhraseIdx;
     }
 
     // Write Lyrics

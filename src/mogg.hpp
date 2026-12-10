@@ -85,12 +85,14 @@ inline bool DecryptCtrSlice(const uint8_t key[16], const uint8_t iv[16], uint64_
 }
 
 // Extract decrypted Ogg Vorbis bytes from a MOGG file inside an STFS package
-inline bool ExtractOggFromCon(const Stfs::Package& pkg, const Stfs::FileEntry& fe, std::vector<uint8_t>& oggOut) {
+inline bool ExtractOggFromCon(const Stfs::Package& pkg, const Stfs::FileEntry& fe, std::vector<uint8_t>& oggOut, uint32_t* outVer = nullptr) {
     oggOut.clear();
+    if (outVer) *outVer = 0;
     std::vector<uint8_t> raw;
     if (!pkg.ReadFile(fe, raw) || raw.size() < 24) return false;
 
     uint32_t ver = ReadLE32(raw.data());
+    if (outVer) *outVer = ver;
     uint32_t oggOff = ReadLE32(raw.data() + 4);
     if (oggOff >= raw.size()) return false;
 

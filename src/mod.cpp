@@ -66,6 +66,7 @@ static void (*g_texApply)(Il2CppObject* self, bool updateMipmaps, bool makeNoLon
 static uint8_t* (*g_loadNativeImage)(const void* data, int32_t length, int32_t* width, int32_t* height, int32_t* components) = nullptr;
 static void (*g_freeNativeImage)(void* image) = nullptr;
 static bool (*g_isMainThread)() = nullptr;
+static bool (*g_isCancelRequested)(void** pToken, const MethodInfo* mi) = nullptr;
 
 // ============================================================================
 // JSON Helpers & Manifest Generation
@@ -370,7 +371,10 @@ static void ScanConFile(const std::wstring& path, uint64_t fileSize) {
 
         std::vector<uint8_t> songFile;
         MidiCompiler::CompileSummary sum{};
-        if (!MidiCompiler::CompileToSongFile(midBytes.data(), midBytes.size(), meta, artPng, durMs, songFile, sum)) {
+        // Album art is loaded directly onto SongNode.AlbumArt from cs->cachedArtPng, so pass empty art here
+        // to avoid duplicating ~787 KB uncompressed PNG per song in RAM.
+        static const std::vector<uint8_t> emptyArt;
+        if (!MidiCompiler::CompileToSongFile(midBytes.data(), midBytes.size(), meta, emptyArt, durMs, songFile, sum)) {
             ModLog::Info("WARN: Failed to compile MIDI for %s", meta.name.c_str());
             continue;
         }
@@ -516,6 +520,17 @@ using FnCloseReencryption = void(*)(void* reenc);
 using FnLoadBankStemCallback = int32_t(*)(uint32_t cbType, void* instancePtr, void* paramPtr);
 using FnLoadAlbumArt = void*(*)(void* outRet, Il2CppObject* songEntry, void* ct);
 
+struct SoloPhraseStruct {
+    int32_t totalNotes;
+    int32_t hitCount;
+    int32_t missCount;
+    int32_t overhitPenalty;
+    uint64_t maxScore;
+    uint64_t score;
+};
+using FnSoloAddHit = void(*)(SoloPhraseStruct* self, const MethodInfo* mi);
+using FnSoloAddMiss = void(*)(SoloPhraseStruct* self, int32_t count, const MethodInfo* mi);
+
 static FnIl2CppInit o_il2cpp_init = nullptr;
 static FnIl2CppInitUtf16 o_il2cpp_init_utf16 = nullptr;
 static FnLoadSongs o_LoadSongs = nullptr;
@@ -526,6 +541,26 @@ static FnLoadAudioFile o_LoadAudioFile = nullptr;
 static FnCloseReencryption o_CloseReencryption = nullptr;
 static FnLoadBankStemCallback o_LoadBankStemCallback = nullptr;
 static FnLoadAlbumArt o_LoadAlbumArt = nullptr;
+static FnSoloAddHit o_SoloAddHit = nullptr;
+static FnSoloAddMiss o_SoloAddMiss = nullptr;
+
+// Guard against Stage Tour's SoloPhrase::AddHit / AddMiss throwing InvalidOperationException
+// during engine sustain/Star Power rebases inside solos (prevents mid-song kick to menu).
+static void hk_SoloAddHit(SoloPhraseStruct* self, const MethodInfo* mi) {
+    if (self && (self->hitCount + self->missCount >= self->totalNotes)) {
+        return;
+    }
+    o_SoloAddHit(self, mi);
+}
+
+static void hk_SoloAddMiss(SoloPhraseStruct* self, int32_t count, const MethodInfo* mi) {
+    if (self && count > 0) {
+        int32_t rem = self->totalNotes - (self->hitCount + self->missCount);
+        if (rem <= 0) return;
+        if (count > rem) count = rem;
+    }
+    o_SoloAddMiss(self, count, mi);
+}
 
 // Hook 0: SongEntryExtensions::LoadAlbumArt -> captures Unity main thread ID reliably
 static void* hk_LoadAlbumArt(void* outRet, Il2CppObject* songEntry, void* ct) {
@@ -613,6 +648,9 @@ static Il2CppObject* hk_GetSongNode(void* self, Il2CppString* id) {
                 Il2CppObject* tex = CreateTextureFromPng(cs->cachedArtPng);
                 if (tex) {
                     *(Il2CppObject**)((uint8_t*)node + g_offNodeArt) = tex;
+                    // Free raw PNG bytes once uploaded to GPU Texture2D to save RAM on large libraries
+                    cs->cachedArtPng.clear();
+                    cs->cachedArtPng.shrink_to_fit();
                     ModLog::Info("Loaded AlbumArt Texture2D %p for %s", tex, sid.c_str());
                 } else {
                     ModLog::Info("WARN: Failed to create AlbumArt Texture2D for %s", sid.c_str());
@@ -697,7 +735,12 @@ static void* hk_LoadAudioFile(Il2CppObject* self, void* ct) {
             }
             if (cs) {
                 ModLog::Info("hk_LoadAudioFile for custom song %s", sid.c_str());
-                return CustomAudio::CreateAudioHandle(cs->id, cs->conPath, cs->meta);
+                auto cancelCheck = [ct]() -> bool {
+                    if (!ct || !g_isCancelRequested) return false;
+                    void* tok = ct;
+                    return g_isCancelRequested(&tok, nullptr);
+                };
+                return CustomAudio::CreateAudioHandle(cs->id, cs->conPath, cs->meta, cancelCheck);
             }
         }
     }
@@ -838,6 +881,8 @@ static void InstallGameHooks() {
     auto* clsFmodRT        = Il2Cpp::FindClass("FMODUnity.dll", "FMODUnity", "RuntimeManager");
     auto* clsTexLoader     = Il2Cpp::FindClass("RebirthClient.Common.dll", "RebirthClient.Common.Helpers", "TextureLoader");
     auto* clsThreadHelper  = Il2Cpp::FindClass("RebirthClient.Common.dll", "RebirthClient.Common.Helpers", "ThreadHelper");
+    auto* clsCancelTok     = Il2Cpp::FindClass("mscorlib.dll", "System.Threading", "CancellationToken");
+    auto* clsSoloPhrase    = Il2Cpp::FindClass("RebirthCommon.Package.dll", "RebirthCommon.Engine.Phrases", "SoloPhrase");
     g_clsTexture2D         = Il2Cpp::FindClass("UnityEngine.CoreModule.dll", "UnityEngine", "Texture2D");
 
     if (g_clsSongNode) {
@@ -854,6 +899,9 @@ static void InstallGameHooks() {
     }
     if (clsThreadHelper) {
         g_isMainThread = (decltype(g_isMainThread))Il2Cpp::GetMethodPtr(clsThreadHelper, "get_IsCurrentThreadMain", 0);
+    }
+    if (clsCancelTok) {
+        g_isCancelRequested = (decltype(g_isCancelRequested))Il2Cpp::GetMethodPtr(clsCancelTok, "get_IsCancellationRequested", 0);
     }
     if (clsTexLoader) {
         g_loadNativeImage = (decltype(g_loadNativeImage))Il2Cpp::GetMethodPtr(clsTexLoader, "LoadNativeImage", 5);
@@ -888,7 +936,14 @@ static void InstallGameHooks() {
     Hook::Install(pCloseRe,   (void*)&hk_CloseReencryption,   (void**)&o_CloseReencryption,   "AssetLoading::CloseReencryption");
     Hook::Install(pStemCb,    (void*)&hk_LoadBankStemCallback,(void**)&o_LoadBankStemCallback,"BankSongAudio::LoadBankStemCallback");
 
-    ModLog::Info("All RB3 CON mod hooks installed!");
+    if (clsSoloPhrase) {
+        void* pSoloHit  = Il2Cpp::GetMethodPtr(clsSoloPhrase, "AddHit", 0);
+        void* pSoloMiss = Il2Cpp::GetMethodPtr(clsSoloPhrase, "AddMiss", 1);
+        if (pSoloHit)  Hook::Install(pSoloHit,  (void*)&hk_SoloAddHit,  (void**)&o_SoloAddHit,  "SoloPhrase::AddHit");
+        if (pSoloMiss) Hook::Install(pSoloMiss, (void*)&hk_SoloAddMiss, (void**)&o_SoloAddMiss, "SoloPhrase::AddMiss");
+    }
+
+    ModLog::Info("All RB3 CON mod hooks installed! (cancelToken=%p)", (void*)g_isCancelRequested);
 }
 
 static int hk_il2cpp_init(const char* domain_name) {

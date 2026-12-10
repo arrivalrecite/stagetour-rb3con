@@ -8,8 +8,8 @@
 #include <vector>
 #include <memory>
 #include <mutex>
+#include <functional>
 #include <unordered_map>
-#include <unordered_set>
 #include <algorithm>
 #include "log.hpp"
 #include "stfs.hpp"
@@ -59,6 +59,12 @@ struct DecodedSongStems {
     int sampleRate = 44100;
     uint32_t lengthMs = 0;
     std::vector<int16_t> stems[STEM_MAX]; // Stereo interleaved PCM16 per stem
+
+    size_t ApproxBytes() const {
+        size_t total = 0;
+        for (int i = 0; i < STEM_MAX; i++) total += stems[i].size() * sizeof(int16_t);
+        return total;
+    }
 };
 
 struct ActiveAudioHandle {
@@ -110,8 +116,10 @@ inline FmodApi g_fmod;
 inline void* (*g_getCoreSystem)() = nullptr; // FMODUnity.RuntimeManager::get_CoreSystem()
 
 inline std::mutex g_audioMtx;
-inline std::unordered_set<void*> g_activeHandles;
-// Simple 2-entry cache so hover-preview -> play is instant (0ms)
+inline std::mutex g_decodeMtx; // Serializes all MOGG decodes & protects g_decSys
+inline void* g_decSys = nullptr; // Persistent FMOD_OUTPUTTYPE_NOSOUND_NRT Core system (no mixer thread)
+inline std::unordered_map<void*, std::shared_ptr<ActiveAudioHandle>> g_activeHandles;
+// Small cache (up to 2 songs, capped at ~256 MB) so hover-preview -> play is instant (0ms)
 inline std::vector<std::shared_ptr<DecodedSongStems>> g_decodedCache;
 
 inline int ProgrammerNameToStem(const char* name) {
@@ -128,19 +136,51 @@ inline int ProgrammerNameToStem(const char* name) {
     return -1;
 }
 
+inline std::shared_ptr<DecodedSongStems> FindCachedDecoded(const std::string& songId) {
+    std::lock_guard<std::mutex> lk(g_audioMtx);
+    for (const auto& c : g_decodedCache) {
+        if (c && c->songId == songId) return c;
+    }
+    return nullptr;
+}
+
+// Must be called with g_decodeMtx held
+inline void* EnsureDecodeSystemLocked() {
+    if (g_decSys) return g_decSys;
+    void* sys = nullptr;
+    int r = g_fmod.System_Create(&sys, 0x00020309u);
+    if (r != 0 || !sys) {
+        ModLog::Info("ERROR: FMOD_System_Create failed (%d)", r);
+        return nullptr;
+    }
+    // FMOD_OUTPUTTYPE_NOSOUND_NRT (4): non-realtime, spawns zero background mixer threads
+    g_fmod.System_SetOutput(sys, 4);
+    r = g_fmod.System_Init(sys, 8, 0, nullptr);
+    if (r != 0) {
+        // Fallback to FMOD_OUTPUTTYPE_NOSOUND (2)
+        g_fmod.System_SetOutput(sys, 2);
+        r = g_fmod.System_Init(sys, 8, 0, nullptr);
+    }
+    if (r != 0) {
+        g_fmod.System_Release(sys);
+        ModLog::Info("ERROR: FMOD_System_Init failed (%d)", r);
+        return nullptr;
+    }
+    g_decSys = sys;
+    return g_decSys;
+}
+
 inline std::shared_ptr<DecodedSongStems> DecodeMoggToStems(
     const std::string& songId,
     const std::wstring& conPath,
-    const Dta::SongMeta& meta)
+    const Dta::SongMeta& meta,
+    const std::function<bool()>& isCancelled = nullptr)
 {
-    {
-        std::lock_guard<std::mutex> lk(g_audioMtx);
-        for (const auto& c : g_decodedCache) {
-            if (c->songId == songId) {
-                ModLog::Info("Audio cache hit for %s", songId.c_str());
-                return c;
-            }
-        }
+    if (isCancelled && isCancelled()) return nullptr;
+
+    if (auto cached = FindCachedDecoded(songId)) {
+        ModLog::Info("Audio cache hit for %s", songId.c_str());
+        return cached;
     }
 
     if (!g_fmod.EnsureLoaded()) {
@@ -148,197 +188,250 @@ inline std::shared_ptr<DecodedSongStems> DecodeMoggToStems(
         return nullptr;
     }
 
-    Stfs::Package pkg;
-    if (!pkg.Open(conPath)) {
-        ModLog::Info("ERROR: Failed to open CON for audio: %s", songId.c_str());
+    // Serialize all MOGG decodes so rapid scrolling or duplicate requests never race FMOD or spike RAM
+    std::lock_guard<std::mutex> dlk(g_decodeMtx);
+
+    if (isCancelled && isCancelled()) {
+        ModLog::Info("Audio decode cancelled before start for %s", songId.c_str());
         return nullptr;
     }
-    const Stfs::FileEntry* moggFe = pkg.FindFile(meta.moggPath);
-    if (!moggFe) moggFe = pkg.FindBySuffix(".mogg");
-    if (!moggFe) {
-        ModLog::Info("ERROR: No .mogg found in CON for %s", songId.c_str());
-        return nullptr;
+    if (auto cached = FindCachedDecoded(songId)) {
+        ModLog::Info("Audio cache hit (post-lock) for %s", songId.c_str());
+        return cached;
     }
 
-    std::vector<uint8_t> ogg;
-    if (!Mogg::ExtractOggFromCon(pkg, *moggFe, ogg)) {
-        ModLog::Info("ERROR: Failed to extract/decrypt MOGG for %s", songId.c_str());
-        return nullptr;
-    }
-    ModLog::Info("Extracted OGG for %s (%zu bytes), decoding via FMOD...", songId.c_str(), ogg.size());
-
-    // Create a temporary NOSOUND FMOD Core system for clean off-thread Ogg Vorbis decoding
-    void* decSys = nullptr;
-    int r = g_fmod.System_Create(&decSys, 0x00020309u);
-    if (r != 0 || !decSys) {
-        ModLog::Info("ERROR: FMOD_System_Create failed (%d)", r);
-        return nullptr;
-    }
-    g_fmod.System_SetOutput(decSys, 2); // FMOD_OUTPUTTYPE_NOSOUND
-    r = g_fmod.System_Init(decSys, 8, 0, nullptr);
-    if (r != 0) {
-        g_fmod.System_Release(decSys);
-        ModLog::Info("ERROR: FMOD_System_Init failed (%d)", r);
-        return nullptr;
-    }
-
-    FmodCreateSoundExInfo ex{};
-    ex.cbsize = sizeof(ex);
-    ex.length = (uint32_t)ogg.size();
-
-    void* snd = nullptr;
-    // FMOD_OPENMEMORY (0x800) | FMOD_CREATESAMPLE (0x2)
-    r = g_fmod.System_CreateSound(decSys, ogg.data(), 0x00000802u, &ex, &snd);
-    ogg.clear();
-    ogg.shrink_to_fit();
-    if (r != 0 || !snd) {
-        g_fmod.System_Release(decSys);
-        ModLog::Info("ERROR: FMOD_System_CreateSound (OGG decode) failed (%d) for %s", r, songId.c_str());
-        return nullptr;
-    }
-
-    int st = 0, sf = 0, nCh = 0, bits = 0;
-    uint32_t lenMs = 0, lenPcm = 0, lenBytes = 0;
-    float freq = 44100.0f;
-    int prio = 0;
-    g_fmod.Sound_GetFormat(snd, &st, &sf, &nCh, &bits);
-    g_fmod.Sound_GetLength(snd, &lenMs, 1);
-    g_fmod.Sound_GetLength(snd, &lenPcm, 2);
-    g_fmod.Sound_GetLength(snd, &lenBytes, 4);
-    g_fmod.Sound_GetDefaults(snd, &freq, &prio);
-
-    ModLog::Info("Decoded %s: ch=%d bits=%d freq=%.0f lenMs=%u frames=%u", songId.c_str(), nCh, bits, freq, lenMs, lenPcm);
-
-    void *p1 = nullptr, *p2 = nullptr;
-    uint32_t l1 = 0, l2 = 0;
-    r = g_fmod.Sound_Lock(snd, 0, lenBytes, &p1, &p2, &l1, &l2);
-    if (r != 0 || !p1 || nCh <= 0 || bits != 16) {
-        g_fmod.Sound_Release(snd);
-        g_fmod.System_Release(decSys);
-        ModLog::Info("ERROR: FMOD_Sound_Lock failed (%d) or unsupported format", r);
-        return nullptr;
-    }
-
-    auto decoded = std::make_shared<DecodedSongStems>();
-    decoded->songId = songId;
-    decoded->sampleRate = (int)std::lround(freq);
-    decoded->lengthMs = lenMs;
-
-    // Map each MOGG channel -> Stage Tour stem index (-1 = crowd/ignore)
-    std::vector<int> chToStem(nCh, STEM_BACKING);
-    auto assignChs = [&](const std::vector<int>& chs, int stemIdx) {
-        for (int c : chs) {
-            if (c >= 0 && c < nCh) chToStem[c] = stemIdx;
+    try {
+        Stfs::Package pkg;
+        if (!pkg.Open(conPath)) {
+            ModLog::Info("ERROR: Failed to open CON for audio: %s", songId.c_str());
+            return nullptr;
         }
-    };
-    assignChs(meta.chDrum, STEM_DRUMS);
-    assignChs(meta.chBass, STEM_BASS);
-    assignChs(meta.chGuitar, STEM_GUITAR);
-    assignChs(meta.chVocals, STEM_VOCALS);
-    assignChs(meta.chKeys, STEM_KEYS);
-    assignChs(meta.chCrowd, -1); // Stage Tour has its own live venue crowd
+        const Stfs::FileEntry* moggFe = pkg.FindFile(meta.moggPath);
+        if (!moggFe) moggFe = pkg.FindBySuffix(".mogg");
+        if (!moggFe) {
+            ModLog::Info("ERROR: No .mogg found in CON for %s", songId.c_str());
+            return nullptr;
+        }
 
-    // Precompute per-channel left/right equal-power gains from DTA pans & vols
-    std::vector<float> gainL(nCh, 0.70710678f);
-    std::vector<float> gainR(nCh, 0.70710678f);
-    bool stemHasCh[STEM_MAX] = {};
+        if (isCancelled && isCancelled()) return nullptr;
 
-    for (int c = 0; c < nCh; c++) {
-        int s = chToStem[c];
-        if (s >= 0 && s < STEM_MAX) stemHasCh[s] = true;
+        std::vector<uint8_t> ogg;
+        uint32_t moggVer = 0;
+        if (!Mogg::ExtractOggFromCon(pkg, *moggFe, ogg, &moggVer)) {
+            ModLog::Info("ERROR: Failed to extract/decrypt MOGG for %s (ver=0x%02x size=%u)",
+                         songId.c_str(), moggVer, moggFe->fileSize);
+            return nullptr;
+        }
 
-        float volDb = (c < (int)meta.vols.size()) ? meta.vols[c] : 0.0f;
-        float pan = (c < (int)meta.pans.size()) ? meta.pans[c] : 0.0f;
-        if (pan < -1.0f) pan = -1.0f;
-        if (pan > 1.0f) pan = 1.0f;
-        // If no pans in DTA and stereo pair, default L/R
-        if (meta.pans.empty() && nCh == 2) pan = (c == 0) ? -1.0f : 1.0f;
+        if (isCancelled && isCancelled()) {
+            ModLog::Info("Audio decode cancelled after OGG extract for %s", songId.c_str());
+            return nullptr;
+        }
 
-        float lin = std::pow(10.0f, volDb / 20.0f);
-        float angle = (pan + 1.0f) * (3.14159265f * 0.25f);
-        gainL[c] = lin * std::cos(angle);
-        gainR[c] = lin * std::sin(angle);
-    }
+        ModLog::Info("Extracted OGG for %s (%zu bytes), decoding via FMOD...", songId.c_str(), ogg.size());
 
-    uint32_t totalFrames = l1 / (uint32_t)(nCh * 2);
-    const int16_t* src = (const int16_t*)p1;
+        void* decSys = EnsureDecodeSystemLocked();
+        if (!decSys) return nullptr;
 
-    // Mix into stereo int16 buffers for each populated stem
-    for (int s = 0; s < STEM_MAX; s++) {
-        if (!stemHasCh[s]) continue;
-        std::vector<int> chs;
-        for (int c = 0; c < nCh; c++) if (chToStem[c] == s) chs.push_back(c);
+        FmodCreateSoundExInfo ex{};
+        ex.cbsize = sizeof(ex);
+        ex.length = (uint32_t)ogg.size();
 
-        auto& dst = decoded->stems[s];
-        dst.resize((size_t)totalFrames * 2);
-        int16_t* out = dst.data();
+        void* snd = nullptr;
+        // FMOD_OPENMEMORY (0x800) | FMOD_CREATESAMPLE (0x2)
+        int r = g_fmod.System_CreateSound(decSys, ogg.data(), 0x00000802u, &ex, &snd);
+        ogg.clear();
+        ogg.shrink_to_fit();
+        if (r != 0 || !snd) {
+            ModLog::Info("ERROR: FMOD_System_CreateSound (OGG decode) failed (%d) for %s", r, songId.c_str());
+            return nullptr;
+        }
 
-        for (uint32_t f = 0; f < totalFrames; f++) {
-            const int16_t* frame = src + (size_t)f * nCh;
-            float accL = 0.0f, accR = 0.0f;
+        if (isCancelled && isCancelled()) {
+            g_fmod.Sound_Release(snd);
+            ModLog::Info("Audio decode cancelled after FMOD decode for %s", songId.c_str());
+            return nullptr;
+        }
+
+        int st = 0, sf = 0, nCh = 0, bits = 0;
+        uint32_t lenMs = 0, lenPcm = 0, lenBytes = 0;
+        float freq = 44100.0f;
+        int prio = 0;
+        g_fmod.Sound_GetFormat(snd, &st, &sf, &nCh, &bits);
+        g_fmod.Sound_GetLength(snd, &lenMs, 1);
+        g_fmod.Sound_GetLength(snd, &lenPcm, 2);
+        g_fmod.Sound_GetLength(snd, &lenBytes, 4);
+        g_fmod.Sound_GetDefaults(snd, &freq, &prio);
+
+        ModLog::Info("Decoded %s: ch=%d bits=%d freq=%.0f lenMs=%u frames=%u",
+                     songId.c_str(), nCh, bits, freq, lenMs, lenPcm);
+
+        if (nCh <= 0 || bits != 16 || lenBytes == 0) {
+            g_fmod.Sound_Release(snd);
+            ModLog::Info("ERROR: Unsupported decoded audio format for %s (ch=%d bits=%d bytes=%u)",
+                         songId.c_str(), nCh, bits, lenBytes);
+            return nullptr;
+        }
+
+        void *p1 = nullptr, *p2 = nullptr;
+        uint32_t l1 = 0, l2 = 0;
+        r = g_fmod.Sound_Lock(snd, 0, lenBytes, &p1, &p2, &l1, &l2);
+        if (r != 0 || !p1) {
+            g_fmod.Sound_Release(snd);
+            ModLog::Info("ERROR: FMOD_Sound_Lock failed (%d) for %s", r, songId.c_str());
+            return nullptr;
+        }
+
+        auto decoded = std::make_shared<DecodedSongStems>();
+        decoded->songId = songId;
+        decoded->sampleRate = (int)std::lround(freq);
+        decoded->lengthMs = lenMs;
+
+        // Map each MOGG channel -> Stage Tour stem index (-1 = crowd/ignore)
+        std::vector<int> chToStem(nCh, STEM_BACKING);
+        auto assignChs = [&](const std::vector<int>& chs, int stemIdx) {
             for (int c : chs) {
-                float v = (float)frame[c];
-                accL += v * gainL[c];
-                accR += v * gainR[c];
+                if (c >= 0 && c < nCh) chToStem[c] = stemIdx;
             }
-            if (accL > 32767.0f) accL = 32767.0f;
-            else if (accL < -32768.0f) accL = -32768.0f;
-            if (accR > 32767.0f) accR = 32767.0f;
-            else if (accR < -32768.0f) accR = -32768.0f;
-            out[f * 2]     = (int16_t)accL;
-            out[f * 2 + 1] = (int16_t)accR;
+        };
+        assignChs(meta.chDrum, STEM_DRUMS);
+        assignChs(meta.chBass, STEM_BASS);
+        assignChs(meta.chGuitar, STEM_GUITAR);
+        assignChs(meta.chVocals, STEM_VOCALS);
+        assignChs(meta.chKeys, STEM_KEYS);
+        assignChs(meta.chCrowd, -1); // Stage Tour has its own live venue crowd
+
+        // Precompute per-channel left/right equal-power gains from DTA pans & vols
+        std::vector<float> gainL(nCh, 0.70710678f);
+        std::vector<float> gainR(nCh, 0.70710678f);
+        bool stemHasCh[STEM_MAX] = {};
+
+        for (int c = 0; c < nCh; c++) {
+            int s = chToStem[c];
+            if (s >= 0 && s < STEM_MAX) stemHasCh[s] = true;
+
+            float volDb = (c < (int)meta.vols.size()) ? meta.vols[c] : 0.0f;
+            float pan = (c < (int)meta.pans.size()) ? meta.pans[c] : 0.0f;
+            if (pan < -1.0f) pan = -1.0f;
+            if (pan > 1.0f) pan = 1.0f;
+            if (meta.pans.empty() && nCh == 2) pan = (c == 0) ? -1.0f : 1.0f;
+
+            float lin = std::pow(10.0f, volDb / 20.0f);
+            float angle = (pan + 1.0f) * (3.14159265f * 0.25f);
+            gainL[c] = lin * std::cos(angle);
+            gainR[c] = lin * std::sin(angle);
         }
-    }
 
-    g_fmod.Sound_Unlock(snd, p1, p2, l1, l2);
-    g_fmod.Sound_Release(snd);
-    g_fmod.System_Release(decSys);
+        uint32_t totalFrames = l1 / (uint32_t)(nCh * 2);
+        const int16_t* src = (const int16_t*)p1;
 
-    {
-        std::lock_guard<std::mutex> lk(g_audioMtx);
-        if (g_decodedCache.size() >= 2) g_decodedCache.erase(g_decodedCache.begin());
-        g_decodedCache.push_back(decoded);
+        // Mix into stereo int16 buffers for each populated stem
+        for (int s = 0; s < STEM_MAX; s++) {
+            if (!stemHasCh[s]) continue;
+            if (isCancelled && isCancelled()) {
+                g_fmod.Sound_Unlock(snd, p1, p2, l1, l2);
+                g_fmod.Sound_Release(snd);
+                ModLog::Info("Audio mix cancelled for %s", songId.c_str());
+                return nullptr;
+            }
+            std::vector<int> chs;
+            for (int c = 0; c < nCh; c++) if (chToStem[c] == s) chs.push_back(c);
+
+            auto& dst = decoded->stems[s];
+            dst.resize((size_t)totalFrames * 2);
+            int16_t* out = dst.data();
+
+            for (uint32_t f = 0; f < totalFrames; f++) {
+                const int16_t* frame = src + (size_t)f * nCh;
+                float accL = 0.0f, accR = 0.0f;
+                for (int c : chs) {
+                    float v = (float)frame[c];
+                    accL += v * gainL[c];
+                    accR += v * gainR[c];
+                }
+                if (accL > 32767.0f) accL = 32767.0f;
+                else if (accL < -32768.0f) accL = -32768.0f;
+                if (accR > 32767.0f) accR = 32767.0f;
+                else if (accR < -32768.0f) accR = -32768.0f;
+                out[f * 2]     = (int16_t)accL;
+                out[f * 2 + 1] = (int16_t)accR;
+            }
+        }
+
+        g_fmod.Sound_Unlock(snd, p1, p2, l1, l2);
+        g_fmod.Sound_Release(snd);
+
+        {
+            std::lock_guard<std::mutex> lk(g_audioMtx);
+            // Evict oldest cache entries to keep at most 2 songs and <= 320 MB cached
+            constexpr size_t MAX_CACHE_BYTES = 320ull * 1024ull * 1024ull;
+            size_t newBytes = decoded->ApproxBytes();
+            while (!g_decodedCache.empty()) {
+                size_t curBytes = 0;
+                for (const auto& c : g_decodedCache) curBytes += c->ApproxBytes();
+                if (g_decodedCache.size() < 2 && curBytes + newBytes <= MAX_CACHE_BYTES) break;
+                g_decodedCache.erase(g_decodedCache.begin());
+            }
+            g_decodedCache.push_back(decoded);
+        }
+        ModLog::Info("Mixed stems ready for %s (Backing=%d Guitar=%d Bass=%d Drums=%d Vocals=%d Keys=%d)",
+                     songId.c_str(), (int)stemHasCh[0], (int)stemHasCh[1], (int)stemHasCh[2],
+                     (int)stemHasCh[5], (int)stemHasCh[6], (int)stemHasCh[4]);
+        return decoded;
+    } catch (const std::exception& e) {
+        ModLog::Info("ERROR: Exception during DecodeMoggToStems(%s): %s", songId.c_str(), e.what());
+        return nullptr;
+    } catch (...) {
+        ModLog::Info("ERROR: Unknown exception during DecodeMoggToStems(%s)", songId.c_str());
+        return nullptr;
     }
-    ModLog::Info("Mixed stems ready for %s (Backing=%d Guitar=%d Bass=%d Drums=%d Vocals=%d Keys=%d)",
-                 songId.c_str(), (int)stemHasCh[0], (int)stemHasCh[1], (int)stemHasCh[2],
-                 (int)stemHasCh[5], (int)stemHasCh[6], (int)stemHasCh[4]);
-    return decoded;
 }
 
-inline void* CreateAudioHandle(const std::string& songId, const std::wstring& conPath, const Dta::SongMeta& meta) {
-    auto dec = DecodeMoggToStems(songId, conPath, meta);
+inline void* CreateAudioHandle(const std::string& songId, const std::wstring& conPath,
+                               const Dta::SongMeta& meta,
+                               const std::function<bool()>& isCancelled = nullptr) {
+    auto dec = DecodeMoggToStems(songId, conPath, meta, isCancelled);
     if (!dec) return nullptr;
-    auto* h = new ActiveAudioHandle();
+    auto h = std::make_shared<ActiveAudioHandle>();
     h->decoded = std::move(dec);
+    void* key = h.get();
     {
         std::lock_guard<std::mutex> lk(g_audioMtx);
-        g_activeHandles.insert(h);
+        g_activeHandles[key] = std::move(h);
     }
-    return h;
+    return key;
+}
+
+inline std::shared_ptr<ActiveAudioHandle> FindCustomAudioHandle(void* ptr) {
+    if (!ptr) return nullptr;
+    std::lock_guard<std::mutex> lk(g_audioMtx);
+    auto it = g_activeHandles.find(ptr);
+    if (it == g_activeHandles.end()) return nullptr;
+    return it->second;
 }
 
 inline bool IsCustomAudioHandle(void* ptr) {
-    if (!ptr) return false;
-    std::lock_guard<std::mutex> lk(g_audioMtx);
-    return g_activeHandles.count(ptr) > 0;
+    return FindCustomAudioHandle(ptr) != nullptr;
 }
 
 inline void DestroyAudioHandle(void* ptr) {
-    ActiveAudioHandle* h = nullptr;
+    std::shared_ptr<ActiveAudioHandle> h;
     {
         std::lock_guard<std::mutex> lk(g_audioMtx);
         auto it = g_activeHandles.find(ptr);
         if (it == g_activeHandles.end()) return;
-        h = (ActiveAudioHandle*)*it;
+        h = std::move(it->second);
         g_activeHandles.erase(it);
     }
     if (h) {
-        std::lock_guard<std::mutex> slk(h->soundMtx);
-        for (void* s : h->createdSounds) {
+        std::vector<void*> toRelease;
+        {
+            std::lock_guard<std::mutex> slk(h->soundMtx);
+            toRelease.swap(h->createdSounds);
+        }
+        for (void* s : toRelease) {
             if (s && g_fmod.Sound_Release) g_fmod.Sound_Release(s);
         }
-        h->createdSounds.clear();
-        delete h;
     }
 }
 
@@ -349,9 +442,8 @@ inline bool HandleStemCallback(uint32_t cbType, void* eventInstancePtr, void* pa
     void* userData = nullptr;
     if (g_fmod.Studio_EventInstance_GetUserData(eventInstancePtr, &userData) != 0 || !userData) return false;
     auto* loadInfo = (BankLoadInfo*)userData;
-    if (!IsCustomAudioHandle(loadInfo->stream)) return false;
-
-    auto* h = (ActiveAudioHandle*)loadInfo->stream;
+    auto h = FindCustomAudioHandle(loadInfo->stream);
+    if (!h) return false;
 
     if (cbType == 0x80u) { // FMOD_STUDIO_EVENT_CALLBACK_CREATE_PROGRAMMER_SOUND
         auto* props = (FmodProgrammerSoundProps*)paramPtr;
@@ -378,8 +470,10 @@ inline bool HandleStemCallback(uint32_t cbType, void* eventInstancePtr, void* pa
         ex.format = 2; // FMOD_SOUND_FORMAT_PCM16
 
         void* fmodSnd = nullptr;
-        // FMOD_OPENMEMORY_POINT (0x10000000) | FMOD_OPENRAW (0x1000) | FMOD_CREATESAMPLE (0x2) | FMOD_ACCURATETIME (0x4000)
-        int r = g_fmod.System_CreateSound(coreSys, pcm.data(), 0x10005002u, &ex, &fmodSnd);
+        // FMOD_OPENMEMORY (0x800) | FMOD_OPENRAW (0x1000) | FMOD_CREATESAMPLE (0x2) | FMOD_ACCURATETIME (0x4000)
+        // Using FMOD_OPENMEMORY (NOT _POINT) makes FMOD own its own sample buffer copy, preventing
+        // any mixer-thread use-after-free when previews stop or cache entries are evicted.
+        int r = g_fmod.System_CreateSound(coreSys, pcm.data(), 0x00005802u, &ex, &fmodSnd);
         if (r == 0 && fmodSnd) {
             {
                 std::lock_guard<std::mutex> slk(h->soundMtx);
@@ -393,19 +487,37 @@ inline bool HandleStemCallback(uint32_t cbType, void* eventInstancePtr, void* pa
         return true;
     }
 
-    if (cbType == 0x100u) { // DESTROY_PROGRAMMER_SOUND
-        // Sounds are released on DESTROYED (matching BankSongAudio lifecycle)
+    if (cbType == 0x100u) { // FMOD_STUDIO_EVENT_CALLBACK_DESTROY_PROGRAMMER_SOUND
+        auto* props = (FmodProgrammerSoundProps*)paramPtr;
+        if (props && props->sound) {
+            void* snd = props->sound;
+            bool removed = false;
+            {
+                std::lock_guard<std::mutex> slk(h->soundMtx);
+                auto it = std::find(h->createdSounds.begin(), h->createdSounds.end(), snd);
+                if (it != h->createdSounds.end()) {
+                    h->createdSounds.erase(it);
+                    removed = true;
+                }
+            }
+            if (removed && g_fmod.Sound_Release) {
+                g_fmod.Sound_Release(snd);
+            }
+        }
         return true;
     }
 
     if (cbType == 0x02u) { // FMOD_STUDIO_EVENT_CALLBACK_DESTROYED
-        // Release all FMOD_SOUND handles now; then let original LoadBankStemCallback clean up
-        // _soundHandles[stream], call AssetLoading::CloseReencryption(stream) (which frees h), and FreeHGlobal(loadInfo)!
-        std::lock_guard<std::mutex> slk(h->soundMtx);
-        for (void* s : h->createdSounds) {
+        // Release any leftover FMOD_SOUND handles; then let original LoadBankStemCallback clean up
+        // _soundHandles[stream], call AssetLoading::CloseReencryption(stream) (which frees h), and FreeHGlobal(loadInfo).
+        std::vector<void*> toRelease;
+        {
+            std::lock_guard<std::mutex> slk(h->soundMtx);
+            toRelease.swap(h->createdSounds);
+        }
+        for (void* s : toRelease) {
             if (s && g_fmod.Sound_Release) g_fmod.Sound_Release(s);
         }
-        h->createdSounds.clear();
         return false; // Let original DESTROYED run cleanly!
     }
 
